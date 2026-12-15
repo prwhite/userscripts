@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Distill
 // @namespace    https://github.com/prwhite
-// @version      1.4.7
+// @version      1.4.8
 // @description  Distill a YouTube video into the paragraph it should have been — one-click OpenAI summary overlay.
 // @author       prwhite
 // @match        https://www.youtube.com/*
@@ -41,7 +41,7 @@
   'use strict';
 
   // ===== CONFIG =====
-  const VERSION = '1.4.7';   // keep in sync with the @version header above
+  const VERSION = '1.4.8';   // keep in sync with the @version header above
   const MODEL = 'gpt-6-luna';
   const REASONING_EFFORT = 'none';   // gpt-6-luna defaults to 'medium', which took ~20s/summary vs ~5s on gpt-4.1
   const LANG = 'en';
@@ -1075,17 +1075,37 @@
     return modeOn() || location.hash === HASH_TRIGGER || /[?&]ytdistill=1\b/.test(location.search);
   }
 
-  // Never let a video play during a distilled arrival — the point is not to watch, and
-  // (bonus) not decoding video eases Safari's GPU. A timestamp click grants a short
-  // window so seek-to-play still works.
+  // Never let a video AUTOPLAY during a distilled arrival — the point is not to watch, and
+  // (bonus) not decoding video eases Safari's GPU. A play the user asked for always goes
+  // through: a click/tap inside the player, a play-pause key, or a timestamp click (which
+  // grants a short window). Once the user has played a video the guard stands down for
+  // that video, because YouTube calls play() again on its own (after seeks, buffering)
+  // and pausing those left the player stuck on a spinner (seen in a Safari web app).
   let allowPlayUntil = 0;
+  let userPlayedId = null;   // video id the user chose to play; the guard ignores it from then on
+  const PLAY_KEYS = new Set(['k', 'K', ' ', 'MediaPlayPause', 'MediaPlay']);
+  function isEditable(el) {
+    return !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ''));
+  }
   function installPlayGuard() {
     try {
+      const grant = () => { allowPlayUntil = Math.max(allowPlayUntil, Date.now() + 2000); };
+      // Only gestures aimed at the player count: a click on a thumbnail also activates the
+      // page, and the autoplay it triggers is exactly what the guard exists to stop.
+      document.addEventListener('pointerdown', (e) => {
+        try { if (e.isTrusted && e.target && e.target.closest && e.target.closest('#movie_player')) grant(); } catch (err) { /* noop */ }
+      }, true);
+      document.addEventListener('keydown', (e) => {
+        try { if (e.isTrusted && PLAY_KEYS.has(e.key) && !isEditable(e.target)) grant(); } catch (err) { /* noop */ }
+      }, true);
       document.addEventListener('play', (e) => {
         try {
-          if (!distillArrival() || Date.now() < allowPlayUntil) return;
           const t = e.target;
-          if (t && t.tagName === 'VIDEO' && !t.paused) t.pause();
+          if (!t || t.tagName !== 'VIDEO' || !distillArrival()) return;
+          const id = getVideoId();
+          if (Date.now() < allowPlayUntil) { userPlayedId = id; return; }
+          if (id && userPlayedId === id) return;
+          if (!t.paused) t.pause();
         } catch (err) { /* noop */ }
       }, true);
     } catch (e) { /* noop */ }
