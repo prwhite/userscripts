@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Playlist Quick Remove
 // @namespace    https://github.com/prwhite
-// @version      1.2.0
+// @version      1.2.1
 // @description  Adds a quick-remove (×) button to each video on any editable YouTube playlist page — Watch Later, Liked videos, and your own playlists — plus a one-click "Remove N watched" for the loaded videos you have already watched
 // @author       prwhite
 // @match        https://www.youtube.com/*
@@ -150,7 +150,7 @@
             });
 
             if (!response.ok) {
-                return { success: false, error: `HTTP ${response.status}` };
+                return { success: false, status: response.status, error: `HTTP ${response.status}` };
             }
 
             const data = await response.json();
@@ -161,6 +161,55 @@
             return { success: false, error: 'Unexpected response' };
         } catch (e) {
             return { success: false, error: e.message };
+        }
+    }
+
+    // The server rejects an edit_playlist call with HTTP 409 while another edit to the
+    // same playlist is still in flight, so every edit goes through one serial chain,
+    // and a 409 that slips through anyway (an edit from another tab) is retried.
+    const CONFLICT_RETRIES = 3;
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    let editChain = Promise.resolve();
+    function serialRemove(setVideoIds, playlistId) {
+        const run = editChain.then(async () => {
+            for (let attempt = 0; ; attempt++) {
+                const result = await removeFromPlaylist(setVideoIds, playlistId);
+                if (result.success || result.status !== 409 || attempt >= CONFLICT_RETRIES) return result;
+                await sleep(400 * 2 ** attempt);
+            }
+        });
+        editChain = run.catch(() => {});
+        return run;
+    }
+
+    // × clicks that land while an edit is in flight wait in this queue, and the next
+    // request removes all of them at once, so quick clicking costs no extra round trips.
+    const clickQueue = [];   // { id, playlistId, resolve }
+    let clickFlushing = false;
+    function queueRemove(setVideoId, playlistId) {
+        return new Promise(resolve => {
+            clickQueue.push({ id: setVideoId, playlistId, resolve });
+            flushClickQueue();
+        });
+    }
+    async function flushClickQueue() {
+        if (clickFlushing) return;
+        clickFlushing = true;
+        try {
+            while (clickQueue.length) {
+                const playlistId = clickQueue[0].playlistId;
+                const batch = [];
+                for (let i = 0; i < clickQueue.length && batch.length < BULK_CHUNK;) {
+                    if (clickQueue[i].playlistId === playlistId) batch.push(...clickQueue.splice(i, 1));
+                    else i++;
+                }
+                const result = await serialRemove(batch.map(b => b.id), playlistId);
+                if (result.success || batch.length === 1) { batch.forEach(b => b.resolve(result)); continue; }
+                // One stale id can sink the whole request: settle each video on its own.
+                for (const b of batch) b.resolve(await serialRemove(b.id, playlistId));
+            }
+        } finally {
+            clickFlushing = false;
         }
     }
 
@@ -283,7 +332,7 @@
             for (let i = 0; i < items.length; i += BULK_CHUNK) {
                 if (getPlaylistId() !== playlistId) break;   // navigated away mid-run
                 const chunk = items.slice(i, i + BULK_CHUNK);
-                const batch = await removeFromPlaylist(chunk.map(it => it.id), playlistId);
+                const batch = await serialRemove(chunk.map(it => it.id), playlistId);
                 if (batch.success) {
                     chunk.forEach(it => { markRowRemoved(it.el, it.id); pending.delete(it.el); });
                     bulkDone += chunk.length;
@@ -293,7 +342,7 @@
                     console.warn('[Playlist Quick Remove] Batch of', chunk.length, 'rejected:', batch.error, '— retrying one at a time');
                     for (const it of chunk) {
                         if (getPlaylistId() !== playlistId) break;
-                        const one = await removeFromPlaylist(it.id, playlistId);
+                        const one = await serialRemove(it.id, playlistId);
                         if (one.success) { markRowRemoved(it.el, it.id); bulkDone++; }
                         else { unfadeRow(it.el); failed++; console.error('[Playlist Quick Remove] Failed to remove video:', one.error); }
                         pending.delete(it.el);
@@ -452,7 +501,7 @@
 
             fadeRow(renderer);   // optimistic
 
-            const result = await removeFromPlaylist(setVideoId, playlistId);
+            const result = await queueRemove(setVideoId, playlistId);
 
             if (result.success) {
                 markRowRemoved(renderer, setVideoId);
