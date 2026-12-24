@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Playlist Quick Remove
 // @namespace    https://github.com/prwhite
-// @version      1.2.1
+// @version      1.2.2
 // @description  Adds a quick-remove (×) button to each video on any editable YouTube playlist page — Watch Later, Liked videos, and your own playlists — plus a one-click "Remove N watched" for the loaded videos you have already watched
 // @author       prwhite
 // @match        https://www.youtube.com/*
@@ -215,6 +215,41 @@
 
     // ========== UI ==========
 
+    // The × swaps its icon for a spinning ring while its removal waits on YouTube
+    // (queued behind another edit, or in flight).
+    function ensureStyles() {
+        if (document.getElementById('pl-quick-remove-style')) return;
+        const style = document.createElement('style');
+        style.id = 'pl-quick-remove-style';
+        style.textContent = `
+            .${BUTTON_CLASS} .pl-spin { display: none; }
+            .${BUTTON_CLASS}[data-pending] svg { display: none; }
+            .${BUTTON_CLASS}[data-pending] .pl-spin {
+                display: block;
+                width: 12px;
+                height: 12px;
+                border: 2px solid rgba(255, 255, 255, 0.3);
+                border-top-color: #fff;
+                border-radius: 50%;
+                animation: pl-quick-remove-spin 0.7s linear infinite;
+            }
+            @keyframes pl-quick-remove-spin { to { transform: rotate(360deg); } }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+    }
+    function setButtonPending(button, on) {
+        if (on) {
+            button.dataset.pending = '';
+            button.style.backgroundColor = 'rgba(0, 0, 0, 0.7)';
+            button.style.cursor = 'progress';
+            button.title = 'Removing…';
+        } else {
+            delete button.dataset.pending;
+            button.style.cursor = 'pointer';
+            button.title = 'Remove from playlist';
+        }
+    }
+
     function showToast(message) {
         const existing = document.getElementById('pl-remove-toast');
         if (existing) existing.remove();
@@ -249,15 +284,31 @@
 
     // ========== ROW STATE ==========
 
-    // Optimistic fade while a removal is in flight; reverted on failure.
+    // Optimistic fade while a removal is in flight; reverted on failure. While the row's
+    // × is showing, everything EXCEPT the × fades (opacity on the row would dim the
+    // spinner with it), and the × spins until YouTube answers.
     function fadeRow(el) {
-        el.style.transition = 'opacity 0.3s';
-        el.style.opacity = '0.3';
+        unfadeRow(el);
+        const btn = el.querySelector('.' + BUTTON_CLASS);
+        const keep = btn && btn.style.display !== 'none' ? btn : null;
+        const nodes = [];
+        if (keep) {
+            for (let n = keep; n && n !== el && n.parentElement; n = n.parentElement)
+                for (const sib of n.parentElement.children) if (sib !== n) nodes.push(sib);
+            setButtonPending(keep, true);
+        } else {
+            nodes.push(el);
+        }
+        nodes.forEach(n => { n.style.transition = 'opacity 0.3s'; n.style.opacity = '0.3'; });
+        el.__plFaded = nodes;
         const titleEl = el.querySelector('#video-title');
         if (titleEl) titleEl.style.textDecoration = 'line-through';
     }
     function unfadeRow(el) {
-        el.style.opacity = '1';
+        (el.__plFaded || []).forEach(n => { n.style.opacity = ''; });
+        el.__plFaded = null;
+        const btn = el.querySelector('.' + BUTTON_CLASS);
+        if (btn) setButtonPending(btn, false);
         const titleEl = el.querySelector('#video-title');
         if (titleEl) titleEl.style.textDecoration = '';
     }
@@ -267,9 +318,9 @@
     // different video is not mistaken for removed.
     function markRowRemoved(el, setVideoId) {
         el.setAttribute(REMOVED_ATTR, setVideoId || 'true');
-        fadeRow(el);
         const btn = el.querySelector('.' + BUTTON_CLASS);
-        if (btn) btn.style.display = 'none';
+        if (btn) { setButtonPending(btn, false); btn.style.display = 'none'; }
+        fadeRow(el);   // the × is gone now, so this fades the whole row
     }
     function isRowRemoved(el) {
         const gone = el.getAttribute(REMOVED_ATTR);
@@ -481,8 +532,13 @@
         path.setAttribute('d', ICON_X);
         svg.appendChild(path);
         button.appendChild(svg);
+        const spin = document.createElement('span');
+        spin.className = 'pl-spin';
+        button.appendChild(spin);
+        ensureStyles();
 
         button.addEventListener('mouseenter', () => {
+            if ('pending' in button.dataset) return;   // nothing to click while it's waiting
             button.style.backgroundColor = 'rgba(255, 0, 0, 0.8)';
         });
 
@@ -494,12 +550,8 @@
             e.preventDefault();
             e.stopPropagation();
 
-            if (button.dataset.processing === 'true') return;
-            button.dataset.processing = 'true';
-            button.style.opacity = '0.5';
-            button.style.cursor = 'wait';
-
-            fadeRow(renderer);   // optimistic
+            if ('pending' in button.dataset) return;
+            fadeRow(renderer);   // optimistic; also starts the × spinning
 
             const result = await queueRemove(setVideoId, playlistId);
 
@@ -507,10 +559,7 @@
                 markRowRemoved(renderer, setVideoId);
                 scheduleBulkUpdate();
             } else {
-                unfadeRow(renderer);
-                button.style.opacity = '1';
-                button.style.cursor = 'pointer';
-                button.dataset.processing = 'false';
+                unfadeRow(renderer);   // also restores the ×
 
                 console.error('[Playlist Quick Remove] Failed to remove video:', result.error);
                 showToast(`Failed to remove: ${result.error}`);
